@@ -1,0 +1,1108 @@
+bl_info = {
+    "name": "Playblast Quad View",
+    "author": "Venkatesh Sanku",
+    "version": (1, 9, 6),
+    "blender": (5, 2, 4),
+    "location": "View3D > Sidebar > Playblast",
+    "description": "Capture viewport screenshots (PNG) and animation playblasts. Auto-names based on .blend file (Screenshot/Playblast).",
+    "category": "3D View",
+}
+
+import bpy
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import traceback
+import atexit
+
+from bpy.props import (
+    StringProperty, BoolProperty, IntProperty,
+    EnumProperty, FloatProperty, PointerProperty,
+)
+
+_PLAYBLAST_RUNNING = False
+_ACTIVE_PLAYBLAST_OPERATOR = None
+
+_VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
+_TEMP_FOLDERS = set()
+
+# ---------------------------------------------------------------------------
+# GENERAL HELPERS
+# ---------------------------------------------------------------------------
+
+def register_temp_folder(folder):
+    """Register temporary folders for auto-cleanup on exit."""
+    if folder not in _TEMP_FOLDERS:
+        _TEMP_FOLDERS.add(folder)
+
+def cleanup_all_temp_folders():
+    """Automatically clean up all registered temp folders when Blender closes."""
+    for folder in _TEMP_FOLDERS:
+        clean_folder(folder)
+
+atexit.register(cleanup_all_temp_folders)
+
+
+def get_view3d_area(context):
+    area = getattr(context, "area", None)
+    if area and area.type == 'VIEW_3D':
+        return area
+    screen = getattr(context, "screen", None)
+    if screen:
+        for candidate in screen.areas:
+            if candidate.type == 'VIEW_3D':
+                return candidate
+    return None
+
+
+def get_window_region(area):
+    if area:
+        for region in area.regions:
+            if region.type == 'WINDOW' and region.width > 0 and region.height > 0:
+                return region
+    return None
+
+
+def get_viewport_capture_rect(area, window):
+    if area is None or window is None:
+        return None
+    win_regions = [
+        r for r in area.regions
+        if r.type == 'WINDOW' and r.width > 0 and r.height > 0
+    ]
+    if not win_regions:
+        return None
+
+    min_x = max(0, min(int(r.x) for r in win_regions))
+    min_y = max(0, min(int(r.y) for r in win_regions))
+    max_x = min(int(window.width), max(int(r.x + r.width) for r in win_regions))
+    max_y = min(int(window.height), max(int(r.y + r.height) for r in win_regions))
+
+    if max_x <= min_x or max_y <= min_y:
+        return None
+    return ((min_x, min_y), (max_x, max_y))
+
+
+def hide_viewport_ui(space, shading_mode=None, hide_overlays=True):
+    old_settings = {}
+    if space is None:
+        return old_settings
+
+    if shading_mode is not None and hasattr(space, "shading"):
+        old_settings["shading"] = space.shading.type
+        space.shading.type = shading_mode
+
+    if hide_overlays and hasattr(space, "overlay"):
+        old_settings["overlays"] = space.overlay.show_overlays
+        space.overlay.show_overlays = False
+
+    for name in (
+        "show_region_ui",
+        "show_region_toolbar",
+        "show_gizmo",
+        "show_region_header",
+    ):
+        if hasattr(space, name):
+            old_settings[name] = getattr(space, name)
+            setattr(space, name, False)
+
+    return old_settings
+
+
+def restore_viewport_ui(space, old_settings):
+    if space is None or not old_settings:
+        return
+    for name, value in old_settings.items():
+        try:
+            if name == "shading":
+                space.shading.type = value
+            elif name == "overlays":
+                space.overlay.show_overlays = value
+            else:
+                setattr(space, name, value)
+        except Exception:
+            pass
+
+
+def ensure_folder(path):
+    if path:
+        os.makedirs(path, exist_ok=True)
+
+
+def safe_remove_timer(wm, timer):
+    if wm and timer:
+        try:
+            wm.event_timer_remove(timer)
+        except Exception:
+            pass
+
+
+def resolve_user_path(filepath, default_name="quadview_render.mp4", is_image=False):
+    # Image ayithe "_screenshot", lekapothe "_playblast" ani fix chestundi
+    suffix = "_screenshot" if is_image else "_playblast"
+
+    # Automatic ga .blend file name extract cheyadam
+    if bpy.data.filepath:
+        blend_name = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]
+        auto_name = blend_name + suffix
+    else:
+        auto_name = "quadview" + suffix
+
+    raw = (filepath or "").strip()
+
+    # User path change cheyakapothe (default unte), auto_name apply cheyadam
+    if raw in ("", "//", "//quadview_render.mp4", "//quadview_render"):
+        raw = "//" + auto_name
+
+    # File inka save cheyakapothe temp folder ki route cheyadam
+    if raw.startswith("//") and not bpy.data.filepath:
+        rel = raw[2:].lstrip("/\\") or auto_name
+        return os.path.join(tempfile.gettempdir(), rel)
+
+    resolved = bpy.path.abspath(raw)
+    if not os.path.isabs(resolved):
+        resolved = os.path.join(tempfile.gettempdir(), resolved)
+    return resolved
+
+
+def get_output_path(filepath):
+    resolved = resolve_user_path(filepath, "quadview_render.mp4", is_image=False)
+    root, _ext = os.path.splitext(resolved)
+    return (root or resolved) + ".mp4"
+
+
+def get_temp_folder(output_path):
+    folder = os.path.splitext(output_path)[0] + "_temp"
+    register_temp_folder(folder)
+    return folder
+
+
+def clean_folder(path):
+    if path and os.path.isdir(path):
+        try:
+            shutil.rmtree(path)
+        except Exception:
+            pass
+
+
+def get_frame_files(folder):
+    if not os.path.isdir(folder):
+        return []
+    pattern = re.compile(r"^quadview_frame_(\d+)\.png$", re.IGNORECASE)
+    found = []
+    for filename in os.listdir(folder):
+        match = pattern.match(filename)
+        if match:
+            found.append((int(match.group(1)), filename))
+    found.sort(key=lambda item: item[0])
+    return [filename for _number, filename in found]
+
+
+def wait_for_file(filepath, timeout=4.0):
+    start = time.monotonic()
+    previous_size = -1
+    stable = 0
+    while time.monotonic() - start < timeout:
+        try:
+            if os.path.isfile(filepath):
+                size = os.path.getsize(filepath)
+                if size > 0 and size == previous_size:
+                    stable += 1
+                    if stable >= 2:
+                        return True
+                else:
+                    stable = 0
+                    previous_size = size
+        except Exception:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def capture_viewport_png(context, area, filepath):
+    window = context.window
+    region = get_window_region(area)
+    if window is None or region is None:
+        raise RuntimeError("No active window or VIEW_3D WINDOW region")
+
+    try:
+        area.tag_redraw()
+        with context.temp_override(
+            window=window, screen=context.screen, area=area, region=region
+        ):
+            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
+    except Exception:
+        pass
+
+    primary_error = None
+
+    try:
+        import imbuf
+        rect = get_viewport_capture_rect(area, window)
+        if rect is None:
+            raise RuntimeError("Could not compute VIEW_3D capture rectangle")
+
+        pixels = window.screenshot(region=rect, use_alpha=False)
+        height = int(pixels.shape[0])
+        width = int(pixels.shape[1])
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Window screenshot returned an empty image")
+
+        ibuf = imbuf.new((width, height))
+        try:
+            ibuf.file_type = 'PNG'
+            with ibuf.with_buffer(write=True) as buffer:
+                buffer.cast('B')[:] = pixels.cast('B')
+            imbuf.write(ibuf, filepath=filepath)
+        finally:
+            try:
+                ibuf.free()
+            except Exception:
+                pass
+
+        if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+            return
+        raise RuntimeError("Window.screenshot did not write a valid PNG")
+    except Exception as exc:
+        primary_error = exc
+
+    try:
+        with context.temp_override(
+            window=window,
+            screen=context.screen,
+            area=area,
+            region=region,
+        ):
+            result = bpy.ops.screen.screenshot_area(
+                filepath=filepath,
+                check_existing=False,
+            )
+        if result and 'FINISHED' in result and wait_for_file(filepath):
+            return
+        raise RuntimeError("screenshot_area returned {}".format(result))
+    except Exception as fallback_error:
+        raise RuntimeError(
+            "Both screenshot methods failed. Window.screenshot: {}; "
+            "screenshot_area: {}".format(primary_error, fallback_error)
+        )
+
+
+def image_dimensions(filepath):
+    try:
+        import imbuf
+        ibuf = imbuf.load(filepath)
+        try:
+            return int(ibuf.size[0]), int(ibuf.size[1])
+        finally:
+            try:
+                ibuf.free()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    image = None
+    try:
+        image = bpy.data.images.load(filepath, check_existing=False)
+        return int(image.size[0]), int(image.size[1])
+    finally:
+        if image:
+            try:
+                bpy.data.images.remove(image)
+            except Exception:
+                pass
+
+
+def quality_to_crf_enum(quality):
+    quality = max(0, min(100, int(quality)))
+    if quality >= 95:
+        return 'PERC_LOSSLESS'
+    if quality >= 80:
+        return 'HIGH'
+    if quality >= 55:
+        return 'MEDIUM'
+    if quality >= 35:
+        return 'LOW'
+    if quality >= 15:
+        return 'VERY_LOW'
+    return 'LOWEST'
+
+
+def build_vse_image_sequence(strips, folder, images):
+    frame_count = len(images)
+    first_path = os.path.join(folder, images[0])
+
+    strip = strips.new_image(
+        name="Playblast_Sequence",
+        filepath=first_path,
+        channel=1,
+        frame_start=1,
+        fit_method='STRETCH',
+    )
+    if strip is None:
+        raise RuntimeError("Could not create VSE image strip")
+
+    try:
+        strip.directory = os.path.join(folder, "")
+    except Exception:
+        pass
+
+    for filename in images[1:]:
+        strip.elements.append(filename)
+
+    strip.frame_final_duration = frame_count
+    if hasattr(strip, "update"):
+        try:
+            strip.update()
+        except Exception:
+            pass
+
+    seq_ok = (len(strip.elements) == frame_count)
+    if seq_ok and frame_count >= 2 and hasattr(strip, "strip_elem_from_frame"):
+        try:
+            e1 = strip.strip_elem_from_frame(1)
+            e2 = strip.strip_elem_from_frame(2)
+            if (
+                e1 is None or e2 is None
+                or e1.filename != images[0]
+                or e2.filename != images[1]
+            ):
+                seq_ok = False
+        except Exception:
+            pass
+
+    if seq_ok:
+        return "sequence"
+
+    strips.remove(strip)
+    for index, filename in enumerate(images):
+        image_path = os.path.join(folder, filename)
+        if not os.path.isfile(image_path):
+            raise RuntimeError("Missing captured frame: " + image_path)
+        s = strips.new_image(
+            name="Playblast_{:04d}".format(index + 1),
+            filepath=image_path,
+            channel=1,
+            frame_start=index + 1,
+            fit_method='STRETCH',
+        )
+        if s is None:
+            raise RuntimeError("Could not create fallback VSE strip for " + filename)
+        s.frame_final_duration = 1
+    return "per_frame"
+
+
+def find_encoded_video(encode_dir, preferred_path=None):
+    if preferred_path:
+        try:
+            abs_pref = bpy.path.abspath(preferred_path)
+            if os.path.isfile(abs_pref) and os.path.getsize(abs_pref) > 0:
+                return abs_pref
+        except Exception:
+            pass
+
+    if not os.path.isdir(encode_dir):
+        return None
+
+    found = []
+    for entry in os.listdir(encode_dir):
+        full = os.path.join(encode_dir, entry)
+        if not os.path.isfile(full):
+            continue
+        size = os.path.getsize(full)
+        if size <= 0:
+            continue
+        ext = os.path.splitext(entry)[1].lower()
+        is_video = 1 if ext in _VIDEO_EXTENSIONS else 0
+        found.append((is_video, size, full))
+
+    if not found:
+        return None
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return found[0][2]
+
+
+# ---------------------------------------------------------------------------
+# PROPERTIES
+# ---------------------------------------------------------------------------
+
+class QP_Props(bpy.types.PropertyGroup):
+    render_filepath: StringProperty(
+        name="Save Path", subtype='FILE_PATH',
+        default="//quadview_render.mp4",
+        description="Path to save the output. Leave as default to auto-name based on .blend file",
+    )
+    is_quad_active: BoolProperty(default=False, options={'SKIP_SAVE'})
+    is_playblasting: BoolProperty(default=False, options={'SKIP_SAVE'})
+    clean_screenshot: BoolProperty(
+        name="Hide UI on Screenshot",
+        description="Temporarily hide sidebar, toolbar, header, gizmos, and overlays during single screenshots",
+        default=True,
+    )
+    use_ffmpeg: BoolProperty(
+        name="Use External FFmpeg",
+        description="Try an installed FFmpeg executable before Blender VSE",
+        default=False,
+    )
+    frame_step: IntProperty(
+        name="Frame Step", default=1, min=1, max=10,
+        description="Capture every Nth scene frame; playback timing is preserved",
+    )
+    resolution_scale: FloatProperty(
+        name="Resolution Scale", default=1.0,
+        min=0.25, max=1.0, subtype='FACTOR',
+    )
+    video_quality: IntProperty(
+        name="Quality", default=90, min=0, max=100,
+        subtype='PERCENTAGE',
+    )
+    shading_mode: EnumProperty(
+        name="Viewport Shading",
+        items=[
+            ('WIREFRAME', "Wireframe", "Wireframe viewport shading", 'SHADING_WIRE', 0),
+            ('SOLID', "Solid", "Solid viewport shading", 'SHADING_SOLID', 1),
+            ('MATERIAL', "Material Preview", "Material Preview shading", 'SHADING_TEXTURE', 2),
+            ('RENDERED', "Rendered", "Rendered viewport shading", 'SHADING_RENDERED', 3),
+        ],
+        default='SOLID',
+    )
+
+
+# ---------------------------------------------------------------------------
+# QUAD VIEW TOGGLE
+# ---------------------------------------------------------------------------
+
+class QP_OT_switch_layout(bpy.types.Operator):
+    bl_idname = "qp.switch_layout"
+    bl_label = "Toggle Quad View"
+    bl_description = "Toggle Quad View in the active 3D Viewport"
+
+    @classmethod
+    def poll(cls, context):
+        return get_view3d_area(context) is not None
+
+    def execute(self, context):
+        area = get_view3d_area(context)
+        region = get_window_region(area)
+        if region is None:
+            self.report({'ERROR'}, "No VIEW_3D WINDOW region found")
+            return {'CANCELLED'}
+        try:
+            with context.temp_override(
+                window=context.window, screen=context.screen,
+                area=area, region=region,
+            ):
+                result = bpy.ops.screen.region_quadview()
+            if not result or 'FINISHED' not in result:
+                raise RuntimeError("Quad View operation did not finish")
+            context.scene.qp_props.is_quad_active = bool(
+                len(area.spaces.active.region_quadviews)
+            )
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, "Quad View failed: {}".format(exc))
+            return {'CANCELLED'}
+
+
+# ---------------------------------------------------------------------------
+# SINGLE SCREENSHOT (ALWAYS PNG)
+# ---------------------------------------------------------------------------
+
+class QP_OT_screenshot_quadview(bpy.types.Operator):
+    bl_idname = "qp.screenshot_quadview"
+    bl_label = "Playblast Screenshot"
+    bl_description = "Save the current 3D Viewport as a PNG image"
+
+    @classmethod
+    def poll(cls, context):
+        return get_view3d_area(context) is not None
+
+    def execute(self, context):
+        props = context.scene.qp_props
+        area = get_view3d_area(context)
+        space = area.spaces.active if area else None
+
+        # is_image=True ga set chesam, so _screenshot ani ostundi
+        filepath = resolve_user_path(props.render_filepath, "quadview_render", is_image=True)
+
+        root, _ext = os.path.splitext(filepath)
+        target = (root or filepath) + ".png"
+        ensure_folder(os.path.dirname(target))
+        temp_png = target + ".capture_tmp.png"
+
+        old_settings = {}
+        try:
+            if props.clean_screenshot and space is not None:
+                old_settings = hide_viewport_ui(space, shading_mode=None, hide_overlays=True)
+
+            if os.path.exists(temp_png):
+                os.remove(temp_png)
+            capture_viewport_png(context, area, temp_png)
+            if not os.path.isfile(temp_png) or os.path.getsize(temp_png) <= 0:
+                raise RuntimeError("Temporary screenshot PNG is missing or empty")
+            os.replace(temp_png, target)
+            if not os.path.isfile(target) or os.path.getsize(target) <= 0:
+                raise RuntimeError("Could not write output PNG image")
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, "Screenshot failed: {}".format(exc))
+            return {'CANCELLED'}
+        finally:
+            if old_settings:
+                restore_viewport_ui(space, old_settings)
+                try:
+                    area.tag_redraw()
+                except Exception:
+                    pass
+            try:
+                if os.path.isfile(temp_png):
+                    os.remove(temp_png)
+            except Exception:
+                pass
+
+        self.report({'INFO'}, "Screenshot saved: {}".format(target))
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# ANIMATION CAPTURE
+# ---------------------------------------------------------------------------
+
+class QP_OT_screenshot_quadview_anim(bpy.types.Operator):
+    bl_idname = "qp.screenshot_quadview_anim"
+    bl_label = "Playblast Animation"
+    bl_description = "Capture the active VIEW_3D / Quad View animation"
+
+    _timer = None
+    _window_manager = None
+
+    @classmethod
+    def poll(cls, context):
+        return (not _PLAYBLAST_RUNNING) and (get_view3d_area(context) is not None)
+
+    def execute(self, context):
+        global _PLAYBLAST_RUNNING, _ACTIVE_PLAYBLAST_OPERATOR
+
+        if _PLAYBLAST_RUNNING:
+            self.report({'WARNING'}, "A Playblast is already running")
+            return {'CANCELLED'}
+
+        scene = context.scene
+        props = scene.qp_props
+        area = get_view3d_area(context)
+        region = get_window_region(area)
+
+        if area is None or region is None:
+            self.report({'ERROR'}, "No usable VIEW_3D area was found")
+            return {'CANCELLED'}
+
+        self.scene = scene
+        self.area = area
+        self.region = region
+        self.space = area.spaces.active
+        self._window_manager = context.window_manager
+        self._timer = None
+
+        self.original_frame = scene.frame_current
+        self.start = scene.frame_start
+        self.end = scene.frame_end
+        self.step = max(1, int(props.frame_step))
+        self.frame = self.start
+        self.capture_index = 1
+        self.output_path = get_output_path(props.render_filepath)
+        self.folder = get_temp_folder(self.output_path)
+
+        self.old_settings = {}
+        try:
+            self.old_settings = hide_viewport_ui(
+                self.space,
+                shading_mode=props.shading_mode,
+                hide_overlays=True,
+            )
+            clean_folder(self.folder)
+            ensure_folder(self.folder)
+        except Exception as exc:
+            self.restore_state()
+            self.report({'ERROR'}, "Could not prepare viewport: {}".format(exc))
+            return {'CANCELLED'}
+
+        _PLAYBLAST_RUNNING = True
+        _ACTIVE_PLAYBLAST_OPERATOR = self
+        props.is_playblasting = True
+
+        try:
+            scene.frame_set(self.frame)
+            context.view_layer.update()
+            area.tag_redraw()
+            self._timer = context.window_manager.event_timer_add(
+                0.05, window=context.window
+            )
+            context.window_manager.modal_handler_add(self)
+        except Exception as exc:
+            self.finish_capture(context)
+            self.report({'ERROR'}, "Could not start Playblast: {}".format(exc))
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, "Playblast capture started")
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC':
+            self.finish_capture(context)
+            self.report({'WARNING'}, "Cancelled. Temp files will be auto-cleaned on exit.")
+            return {'CANCELLED'}
+
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+
+        if self.frame > self.end:
+            self.finish_capture(context)
+            result = bpy.ops.qp.combine_images_to_video()
+            return {'FINISHED'} if 'FINISHED' in result else {'CANCELLED'}
+
+        try:
+            self.scene.frame_set(self.frame)
+            context.view_layer.update()
+            self.area.tag_redraw()
+
+            filepath = os.path.join(
+                self.folder,
+                "quadview_frame_{:04d}.png".format(self.capture_index),
+            )
+            if os.path.exists(filepath):
+                os.remove(filepath)
+
+            capture_viewport_png(context, self.area, filepath)
+            if not os.path.isfile(filepath) or os.path.getsize(filepath) <= 0:
+                raise RuntimeError("Frame PNG was not written completely")
+
+            self.frame += self.step
+            self.capture_index += 1
+            return {'RUNNING_MODAL'}
+
+        except Exception as exc:
+            failed_frame = self.frame
+            traceback.print_exc()
+            self.finish_capture(context)
+            self.report(
+                {'ERROR'},
+                "Capture failed at frame {}: {}".format(failed_frame, exc),
+            )
+            return {'CANCELLED'}
+
+    def restore_state(self):
+        restore_viewport_ui(
+            getattr(self, "space", None),
+            getattr(self, "old_settings", None),
+        )
+
+    def finish_capture(self, context):
+        global _PLAYBLAST_RUNNING, _ACTIVE_PLAYBLAST_OPERATOR
+        safe_remove_timer(self._window_manager, self._timer)
+        self._timer = None
+        self.restore_state()
+        try:
+            self.scene.frame_set(self.original_frame)
+            context.view_layer.update()
+        except Exception:
+            pass
+        try:
+            self.scene.qp_props.is_playblasting = False
+        except Exception:
+            pass
+        _PLAYBLAST_RUNNING = False
+        _ACTIVE_PLAYBLAST_OPERATOR = None
+
+
+# ---------------------------------------------------------------------------
+# VIDEO ENCODING
+# ---------------------------------------------------------------------------
+
+class QP_OT_combine_images_to_video(bpy.types.Operator):
+    bl_idname = "qp.combine_images_to_video"
+    bl_label = "Combine Images to Video"
+    bl_description = "Encode captured PNG frames into an MP4 video"
+
+    def execute(self, context):
+        props = context.scene.qp_props
+        output_path = get_output_path(props.render_filepath)
+        folder = get_temp_folder(output_path)
+        images = get_frame_files(folder)
+
+        if not images:
+            self.report({'ERROR'}, "No Playblast PNG frames found")
+            return {'CANCELLED'}
+
+        ensure_folder(os.path.dirname(output_path))
+        scene = context.scene
+
+        source_fps = float(scene.render.fps)
+        if scene.render.fps_base > 0:
+            source_fps /= float(scene.render.fps_base)
+        fps = source_fps / max(1, int(props.frame_step))
+        if fps <= 0:
+            fps = 24.0
+
+        if props.use_ffmpeg:
+            ffmpeg_path = shutil.which("ffmpeg")
+            if ffmpeg_path and self.encode_with_ffmpeg(
+                context, ffmpeg_path, output_path, folder, fps
+            ):
+                clean_folder(folder)
+                return {'FINISHED'}
+            self.report({'WARNING'}, "External FFmpeg unavailable/failed; trying Blender VSE")
+
+        result = self.encode_with_vse(
+            context, output_path, folder, images, fps
+        )
+        if 'FINISHED' in result:
+            clean_folder(folder)
+        return result
+
+    def encode_with_ffmpeg(self, context, ffmpeg_path, output_path, folder, fps):
+        props = context.scene.qp_props
+        quality = max(0, min(100, int(props.video_quality)))
+        crf = max(0, min(51, int(round((100 - quality) * 51 / 100.0))))
+        scale = max(0.25, min(1.0, float(props.resolution_scale)))
+        pattern = os.path.join(folder, "quadview_frame_%04d.png")
+        scale_filter = "scale=trunc(iw*{}/2)*2:trunc(ih*{}/2)*2".format(scale, scale)
+
+        command = [
+            ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y",
+            "-framerate", "{:.8f}".format(fps),
+            "-start_number", "1", "-i", pattern,
+            "-vf", scale_filter,
+            "-c:v", "libx264", "-preset", "medium",
+            "-pix_fmt", "yuv420p", "-crf", str(crf),
+            "-movflags", "+faststart", output_path,
+        ]
+        try:
+            completed = subprocess.run(
+                command, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if completed.returncode != 0:
+                return False
+            if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+                return False
+            self.report({'INFO'}, "MP4 created using external FFmpeg")
+            return True
+        except Exception:
+            return False
+
+    def encode_with_vse(self, context, output_path, folder, images, fps):
+        source_scene = context.scene
+        temp_scene = None
+        encode_dir = os.path.join(folder, "_vse_out")
+
+        try:
+            first_path = os.path.join(folder, images[0])
+            if not os.path.isfile(first_path):
+                raise RuntimeError("First captured PNG is missing: " + first_path)
+
+            width, height = image_dimensions(first_path)
+            if width < 2 or height < 2:
+                raise RuntimeError("Invalid PNG dimensions: {}x{}".format(width, height))
+
+            temp_scene = bpy.data.scenes.new("QP_Playblast_Encode_TEMP")
+            temp_scene.render.engine = source_scene.render.engine
+
+            scale = max(
+                0.25,
+                min(1.0, float(source_scene.qp_props.resolution_scale)),
+            )
+            out_w = max(2, int(width * scale))
+            out_h = max(2, int(height * scale))
+            out_w -= out_w % 2
+            out_h -= out_h % 2
+
+            render = temp_scene.render
+            render.resolution_x = out_w
+            render.resolution_y = out_h
+            render.resolution_percentage = 100
+            render.fps = max(1, int(round(fps)))
+            render.fps_base = render.fps / fps if fps > 0 else 1.0
+            render.use_sequencer = True
+            render.use_compositing = False
+
+            try:
+                temp_scene.display_settings.display_device = (
+                    source_scene.display_settings.display_device
+                )
+            except Exception:
+                pass
+            try:
+                temp_scene.view_settings.view_transform = 'Standard'
+                temp_scene.view_settings.look = 'None'
+                temp_scene.view_settings.exposure = 0.0
+                temp_scene.view_settings.gamma = 1.0
+            except Exception:
+                pass
+
+            editor = temp_scene.sequence_editor_create()
+            strips = editor.strips if hasattr(editor, "strips") else editor.sequences
+            mode = build_vse_image_sequence(strips, folder, images)
+
+            frame_count = len(images)
+            temp_scene.frame_start = 1
+            temp_scene.frame_end = frame_count
+            temp_scene.frame_set(1)
+
+            image_settings = render.image_settings
+            if hasattr(image_settings, "media_type"):
+                image_settings.media_type = 'VIDEO'
+            image_settings.file_format = 'FFMPEG'
+
+            ffmpeg = render.ffmpeg
+            ffmpeg.format = 'MPEG4'
+            ffmpeg.codec = 'H264'
+            try:
+                ffmpeg.audio_codec = 'NONE'
+            except Exception:
+                pass
+            try:
+                ffmpeg.constant_rate_factor = quality_to_crf_enum(
+                    source_scene.qp_props.video_quality
+                )
+            except Exception:
+                pass
+            try:
+                ffmpeg.ffmpeg_preset = 'GOOD'
+            except Exception:
+                pass
+
+            clean_folder(encode_dir)
+            ensure_folder(encode_dir)
+            render.use_file_extension = True
+            render.filepath = os.path.join(encode_dir, "playblast")
+
+            preferred_path = None
+            try:
+                preferred_path = render.frame_path(frame=temp_scene.frame_start)
+            except Exception:
+                pass
+
+            result = bpy.ops.render.render(
+                animation=True,
+                scene=temp_scene.name,
+            )
+            if not result or 'FINISHED' not in result:
+                raise RuntimeError("bpy.ops.render.render returned {}".format(result))
+
+            generated = find_encoded_video(encode_dir, preferred_path=preferred_path)
+            if generated is None:
+                raise RuntimeError(
+                    "VSE render returned FINISHED but no non-empty video was "
+                    "created inside {}".format(encode_dir)
+                )
+
+            ensure_folder(os.path.dirname(output_path))
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            shutil.move(generated, output_path)
+
+            if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+                raise RuntimeError("Final MP4 is missing or empty")
+
+            size_mb = os.path.getsize(output_path) / (1024.0 * 1024.0)
+            self.report({'INFO'}, "MP4 created with Blender VSE ({:.2f} MB)".format(size_mb))
+            return {'FINISHED'}
+
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, "VSE encoding failed: {}".format(exc))
+            return {'CANCELLED'}
+
+        finally:
+            clean_folder(encode_dir)
+            if temp_scene is not None:
+                try:
+                    bpy.data.scenes.remove(temp_scene)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# UI (CLEAN & STYLISH - ICONS ONLY ON MAIN ITEMS)
+# ---------------------------------------------------------------------------
+
+class QP_PT_panel(bpy.types.Panel):
+    bl_label = "Playblast Panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Playblast"
+
+    # Share of every settings row used by the left-hand label
+    LABEL_WIDTH = 0.36
+
+    def draw_caption(self, layout, text):
+        """Small dimmed section title (no icon)."""
+        row = layout.row()
+        row.active = False
+        row.label(text=text)
+
+    def draw_setting(self, layout, data, prop_name, text, slider=False):
+        """Label on the left, control on the right (no icon)."""
+        split = layout.split(factor=self.LABEL_WIDTH, align=True)
+        split.label(text=text)
+        split.prop(data, prop_name, text="", slider=slider)
+
+    def draw_header(self, context):
+        self.layout.label(text="", icon='VIEW_CAMERA')
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.qp_props
+
+        area = get_view3d_area(context)
+        space = area.spaces.active if area else None
+        is_quad = bool(
+            space is not None
+            and hasattr(space, "region_quadviews")
+            and len(space.region_quadviews) > 0
+        )
+
+        # --- MAIN ACTIONS (icons kept on these) ---
+        action_box = layout.box()
+        view_row = action_box.row(align=True)
+        view_row.scale_y = 1.25
+        view_row.operator(
+            "qp.switch_layout",
+            text="Quad View: ON" if is_quad else "Toggle Quad View",
+            icon='MESH_GRID',
+            depress=is_quad,
+        )
+
+        action_box.separator(factor=0.35)
+        capture_col = action_box.column(align=True)
+        capture_col.scale_y = 1.45
+        capture_col.operator(
+            "qp.screenshot_quadview",
+            text="Screenshot",
+            icon='CAMERA_DATA',
+        )
+        capture_col.operator(
+            "qp.screenshot_quadview_anim",
+            text="Playblast",
+            icon='RENDER_ANIMATION',
+        )
+
+        # --- OUTPUT LOCATION ---
+        path_box = layout.box()
+        self.draw_caption(path_box, "OUTPUT")
+        path_box.prop(props, "render_filepath", text="")
+
+        # --- CAPTURE SETTINGS ---
+        settings_box = layout.box()
+        self.draw_caption(settings_box, "CAPTURE SETTINGS")
+
+        # Viewport shading: icon-only buttons (the icons are the labels)
+        shade_split = settings_box.split(factor=self.LABEL_WIDTH, align=True)
+        shade_split.label(text="Shading")
+        shade_btns = shade_split.row(align=True)
+        shade_btns.prop(props, "shading_mode", expand=True, icon_only=True)
+
+        self.draw_setting(settings_box, props, "video_quality", "Quality", slider=True)
+        self.draw_setting(settings_box, props, "resolution_scale", "Scale", slider=True)
+        self.draw_setting(settings_box, props, "frame_step", "Step")
+
+        settings_box.separator(factor=0.4)
+
+        # Toggle buttons (state is shown by the highlight, no icons needed)
+        toggle_col = settings_box.column(align=True)
+        toggle_col.prop(
+            props,
+            "clean_screenshot",
+            text="Hide UI on Screenshot",
+            toggle=True,
+        )
+        toggle_col.prop(
+            props,
+            "use_ffmpeg",
+            text="Encoder: External FFmpeg" if props.use_ffmpeg else "Encoder: Blender VSE",
+            toggle=True,
+        )
+
+        # --- ACTIVE PLAYBLAST ALERT ---
+        if props.is_playblasting:
+            alert_box = layout.box()
+            alert_box.alert = True
+            alert_box.label(text="PLAYBLAST IN PROGRESS", icon='REC')
+            alert_box.label(text="Press Esc to cancel")
+
+
+# ---------------------------------------------------------------------------
+# REGISTRATION
+# ---------------------------------------------------------------------------
+
+classes = (
+    QP_Props,
+    QP_OT_switch_layout,
+    QP_OT_screenshot_quadview,
+    QP_OT_screenshot_quadview_anim,
+    QP_OT_combine_images_to_video,
+    QP_PT_panel,
+)
+
+
+def register():
+    for cls in reversed(classes):
+        existing = getattr(bpy.types, cls.__name__, None)
+        if existing is not None:
+            try:
+                bpy.utils.unregister_class(existing)
+            except Exception:
+                pass
+
+    if hasattr(bpy.types.Scene, "qp_props"):
+        try:
+            del bpy.types.Scene.qp_props
+        except Exception:
+            pass
+
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+    bpy.types.Scene.qp_props = PointerProperty(type=QP_Props)
+    print("Playblast Quad View 1.9.6 registered for Blender 5.2+ LTS")
+
+
+def unregister():
+    global _PLAYBLAST_RUNNING, _ACTIVE_PLAYBLAST_OPERATOR
+
+    operator = _ACTIVE_PLAYBLAST_OPERATOR
+    if operator is not None:
+        try:
+            safe_remove_timer(operator._window_manager, operator._timer)
+            operator._timer = None
+            operator.restore_state()
+            operator.scene.frame_set(operator.original_frame)
+            operator.scene.qp_props.is_playblasting = False
+        except Exception:
+            pass
+
+    _PLAYBLAST_RUNNING = False
+    _ACTIVE_PLAYBLAST_OPERATOR = None
+
+    if hasattr(bpy.types.Scene, "qp_props"):
+        try:
+            del bpy.types.Scene.qp_props
+        except Exception:
+            pass
+
+    for cls in reversed(classes):
+        existing = getattr(bpy.types, cls.__name__, None)
+        if existing is not None:
+            try:
+                bpy.utils.unregister_class(existing)
+            except Exception:
+                pass
+
+    print("Playblast Quad View unregistered")
+
+
+if __name__ == "__main__":
+    register()
