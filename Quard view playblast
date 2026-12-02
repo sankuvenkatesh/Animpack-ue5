@@ -104,6 +104,9 @@ def hide_viewport_ui(space, shading_mode=None, hide_overlays=True):
         "show_region_toolbar",
         "show_gizmo",
         "show_region_header",
+        "show_region_tool_header",
+        "show_region_hud",
+        "show_region_asset_shelf",
     ):
         if hasattr(space, name):
             old_settings[name] = getattr(space, name)
@@ -511,16 +514,29 @@ class QP_OT_switch_layout(bpy.types.Operator):
 # SINGLE SCREENSHOT (ALWAYS PNG)
 # ---------------------------------------------------------------------------
 
+_SCREENSHOT_RUNNING = False
+
+
 class QP_OT_screenshot_quadview(bpy.types.Operator):
     bl_idname = "qp.screenshot_quadview"
     bl_label = "Playblast Screenshot"
     bl_description = "Save the current 3D Viewport as a PNG image"
 
+    _timer = None
+    _window_manager = None
+
+    # UI is hidden first, then we wait a few timer ticks so Blender really
+    # redraws the viewport WITHOUT the UI before the pixels are captured.
+    WAIT_TICKS = 3
+    WAIT_SECONDS = 0.25
+
     @classmethod
     def poll(cls, context):
-        return get_view3d_area(context) is not None
+        return (not _SCREENSHOT_RUNNING) and (get_view3d_area(context) is not None)
 
     def execute(self, context):
+        global _SCREENSHOT_RUNNING
+
         props = context.scene.qp_props
         area = get_view3d_area(context)
         space = area.spaces.active if area else None
@@ -531,40 +547,93 @@ class QP_OT_screenshot_quadview(bpy.types.Operator):
         root, _ext = os.path.splitext(filepath)
         target = (root or filepath) + ".png"
         ensure_folder(os.path.dirname(target))
-        temp_png = target + ".capture_tmp.png"
 
-        old_settings = {}
+        self.area = area
+        self.space = space
+        self.target = target
+        self.temp_png = target + ".capture_tmp.png"
+        self.old_settings = {}
+        self.ticks = 0
+        self.hidden_at = time.monotonic()
+        self._window_manager = context.window_manager
+        self._timer = None
+
+        if not (props.clean_screenshot and space is not None):
+            # Nothing to hide: capture right away
+            return self.capture_and_finish(context)
+
         try:
-            if props.clean_screenshot and space is not None:
-                old_settings = hide_viewport_ui(space, shading_mode=None, hide_overlays=True)
+            self.old_settings = hide_viewport_ui(space, shading_mode=None, hide_overlays=True)
+            self.hidden_at = time.monotonic()
+            area.tag_redraw()
+            self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
+            context.window_manager.modal_handler_add(self)
+        except Exception as exc:
+            traceback.print_exc()
+            self.cleanup()
+            self.report({'ERROR'}, "Could not prepare screenshot: {}".format(exc))
+            return {'CANCELLED'}
 
-            if os.path.exists(temp_png):
-                os.remove(temp_png)
-            capture_viewport_png(context, area, temp_png)
-            if not os.path.isfile(temp_png) or os.path.getsize(temp_png) <= 0:
+        _SCREENSHOT_RUNNING = True
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type == 'ESC':
+            self.cleanup()
+            self.report({'WARNING'}, "Screenshot cancelled")
+            return {'CANCELLED'}
+
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+
+        self.ticks += 1
+        waited = time.monotonic() - self.hidden_at
+        if self.ticks < self.WAIT_TICKS or waited < self.WAIT_SECONDS:
+            try:
+                self.area.tag_redraw()
+            except Exception:
+                pass
+            return {'RUNNING_MODAL'}
+
+        return self.capture_and_finish(context)
+
+    def capture_and_finish(self, context):
+        try:
+            if os.path.exists(self.temp_png):
+                os.remove(self.temp_png)
+            capture_viewport_png(context, self.area, self.temp_png)
+            if not os.path.isfile(self.temp_png) or os.path.getsize(self.temp_png) <= 0:
                 raise RuntimeError("Temporary screenshot PNG is missing or empty")
-            os.replace(temp_png, target)
-            if not os.path.isfile(target) or os.path.getsize(target) <= 0:
+            os.replace(self.temp_png, self.target)
+            if not os.path.isfile(self.target) or os.path.getsize(self.target) <= 0:
                 raise RuntimeError("Could not write output PNG image")
         except Exception as exc:
             traceback.print_exc()
+            self.cleanup()
             self.report({'ERROR'}, "Screenshot failed: {}".format(exc))
             return {'CANCELLED'}
-        finally:
-            if old_settings:
-                restore_viewport_ui(space, old_settings)
-                try:
-                    area.tag_redraw()
-                except Exception:
-                    pass
+
+        self.cleanup()
+        self.report({'INFO'}, "Screenshot saved: {}".format(self.target))
+        return {'FINISHED'}
+
+    def cleanup(self):
+        global _SCREENSHOT_RUNNING
+        safe_remove_timer(self._window_manager, self._timer)
+        self._timer = None
+        if self.old_settings:
+            restore_viewport_ui(self.space, self.old_settings)
+            self.old_settings = {}
             try:
-                if os.path.isfile(temp_png):
-                    os.remove(temp_png)
+                self.area.tag_redraw()
             except Exception:
                 pass
-
-        self.report({'INFO'}, "Screenshot saved: {}".format(target))
-        return {'FINISHED'}
+        try:
+            if os.path.isfile(self.temp_png):
+                os.remove(self.temp_png)
+        except Exception:
+            pass
+        _SCREENSHOT_RUNNING = False
 
 
 # ---------------------------------------------------------------------------
@@ -926,7 +995,7 @@ class QP_OT_combine_images_to_video(bpy.types.Operator):
 
 
 # ---------------------------------------------------------------------------
-# UI (STYLISH ICONS & MODERN LAYOUT)
+# UI (CLEAN & STYLISH - ICONS ONLY ON MAIN ITEMS)
 # ---------------------------------------------------------------------------
 
 class QP_PT_panel(bpy.types.Panel):
@@ -935,16 +1004,20 @@ class QP_PT_panel(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = "Playblast"
 
-    @staticmethod
-    def draw_prop_with_icon(layout, data, prop_name, icon, text=None, slider=False):
-        row = layout.row(align=True)
-        icon_col = row.row(align=True)
-        icon_col.ui_units_x = 1.2
-        icon_col.label(text="", icon=icon)
-        if text is None:
-            row.prop(data, prop_name, slider=slider)
-        else:
-            row.prop(data, prop_name, text=text, slider=slider)
+    # Share of every settings row used by the left-hand label
+    LABEL_WIDTH = 0.36
+
+    def draw_caption(self, layout, text):
+        """Small dimmed section title (no icon)."""
+        row = layout.row()
+        row.active = False
+        row.label(text=text)
+
+    def draw_setting(self, layout, data, prop_name, text, slider=False):
+        """Label on the left, control on the right (no icon)."""
+        split = layout.split(factor=self.LABEL_WIDTH, align=True)
+        split.label(text=text)
+        split.prop(data, prop_name, text="", slider=slider)
 
     def draw_header(self, context):
         self.layout.label(text="", icon='VIEW_CAMERA')
@@ -961,7 +1034,7 @@ class QP_PT_panel(bpy.types.Panel):
             and len(space.region_quadviews) > 0
         )
 
-        # --- QUICK ACTIONS ---
+        # --- MAIN ACTIONS (icons kept on these) ---
         action_box = layout.box()
         view_row = action_box.row(align=True)
         view_row.scale_y = 1.25
@@ -973,14 +1046,14 @@ class QP_PT_panel(bpy.types.Panel):
         )
 
         action_box.separator(factor=0.35)
-        capture_row = action_box.row(align=True)
-        capture_row.scale_y = 1.45
-        capture_row.operator(
+        capture_col = action_box.column(align=True)
+        capture_col.scale_y = 1.45
+        capture_col.operator(
             "qp.screenshot_quadview",
             text="Screenshot",
             icon='CAMERA_DATA',
         )
-        capture_row.operator(
+        capture_col.operator(
             "qp.screenshot_quadview_anim",
             text="Playblast",
             icon='RENDER_ANIMATION',
@@ -988,56 +1061,38 @@ class QP_PT_panel(bpy.types.Panel):
 
         # --- OUTPUT LOCATION ---
         path_box = layout.box()
-        path_box.label(text="Output Path", icon='OUTPUT')
+        self.draw_caption(path_box, "OUTPUT")
         path_box.prop(props, "render_filepath", text="")
 
         # --- CAPTURE SETTINGS ---
         settings_box = layout.box()
-        settings_box.label(text="Capture Settings", icon='PREFERENCES')
+        self.draw_caption(settings_box, "CAPTURE SETTINGS")
 
-        # Viewport Shading icon selector bar
-        shade_row = settings_box.row(align=True)
-        icon_col = shade_row.row(align=True)
-        icon_col.ui_units_x = 1.2
-        icon_col.label(text="", icon='VIEW3D')
-        split = shade_row.split(factor=0.38, align=True)
-        split.label(text="Shading")
-        shade_btns = split.row(align=True)
+        # Viewport shading: icon-only buttons (the icons are the labels)
+        shade_split = settings_box.split(factor=self.LABEL_WIDTH, align=True)
+        shade_split.label(text="Shading")
+        shade_btns = shade_split.row(align=True)
         shade_btns.prop(props, "shading_mode", expand=True, icon_only=True)
 
-        settings_box.separator(factor=0.35)
-
-        # Sliders & numeric fields with aligned icons
-        self.draw_prop_with_icon(
-            settings_box, props, "video_quality",
-            icon='FILE_MOVIE', slider=True,
-        )
-        self.draw_prop_with_icon(
-            settings_box, props, "resolution_scale",
-            icon='FULLSCREEN_ENTER', slider=True,
-        )
-        self.draw_prop_with_icon(
-            settings_box, props, "frame_step",
-            icon='NEXT_KEYFRAME',
-        )
+        self.draw_setting(settings_box, props, "video_quality", "Quality", slider=True)
+        self.draw_setting(settings_box, props, "resolution_scale", "Scale", slider=True)
+        self.draw_setting(settings_box, props, "frame_step", "Step")
 
         settings_box.separator(factor=0.4)
 
-        # Modern toggle buttons with dynamic icons
+        # Toggle buttons (state is shown by the highlight, no icons needed)
         toggle_col = settings_box.column(align=True)
         toggle_col.prop(
             props,
             "clean_screenshot",
             text="Hide UI on Screenshot",
             toggle=True,
-            icon='HIDE_ON' if props.clean_screenshot else 'HIDE_OFF',
         )
         toggle_col.prop(
             props,
             "use_ffmpeg",
             text="Encoder: External FFmpeg" if props.use_ffmpeg else "Encoder: Blender VSE",
             toggle=True,
-            icon='CONSOLE' if props.use_ffmpeg else 'SEQUENCE',
         )
 
         # --- ACTIVE PLAYBLAST ALERT ---
@@ -1045,7 +1100,7 @@ class QP_PT_panel(bpy.types.Panel):
             alert_box = layout.box()
             alert_box.alert = True
             alert_box.label(text="PLAYBLAST IN PROGRESS", icon='REC')
-            alert_box.label(text="Press Esc to cancel", icon='CANCEL')
+            alert_box.label(text="Press Esc to cancel")
 
 
 # ---------------------------------------------------------------------------
