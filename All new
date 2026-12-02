@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Combined Animation & Gizmo Tools - v2.1.3
+Combined Animation & Gizmo Tools - v2.1.4
 Blender 5.2.4 LTS Compatible
 
 Features:
@@ -21,7 +21,7 @@ Location:
 bl_info = {
     "name": "Combined Animation & Gizmo Tools",
     "author": "Venkatesh Sanku",
-    "version": (2, 1, 3),
+    "version": (2, 1, 4),
     "blender": (5, 2, 0),
     "location": (
         "Timeline / Dope Sheet / Graph Editor header, "
@@ -347,7 +347,7 @@ def cagt_draw_graph_header(self, context):
     layout = self.layout
     layout.separator()
 
-    _draw_action_selector(layout, context)
+    # Action selector / Action Slot are not shown in the Graph Editor header
     _draw_undo_redo(layout)
     _draw_range_button(layout, context)
     # Paste Connect is removed from headers
@@ -504,7 +504,7 @@ def register():
     for type_name, fn in _UI_HOOKS:
         _attach(type_name, fn)
 
-    print("Combined Animation & Gizmo Tools v2.1.3 loaded - Blender 5.2+")
+    print("Combined Animation & Gizmo Tools v2.1.4 loaded - Blender 5.2+")
 
 
 def unregister():
