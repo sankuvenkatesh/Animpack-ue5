@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Combined Animation & Gizmo Tools - v2.1.4
+Combined Animation & Gizmo Tools - v2.1.5
 Blender 5.2.4 LTS Compatible
 
 Features:
@@ -9,6 +9,7 @@ Features:
     - Undo / Redo buttons
     - Action to Scene Range
     - Graph Editor, Dopesheet & Timeline Paste Connect (Context/Key Menus)
+      (works from the Dope Sheet / Timeline even when NO Graph Editor is open)
     - Gizmo size controls
     - Gizmo Preferences shortcut
 
@@ -16,12 +17,24 @@ Location:
     Timeline / Dope Sheet / Graph Editor headers (Action tools)
     Graph Editor / Dope Sheet / Timeline right-click (Paste Connect)
     3D View > Sidebar > Tool
+
+Changes in 2.1.5:
+    - Paste Connect no longer needs a Graph Editor to be open when it is used
+      from the Dope Sheet or Timeline. If no Graph Editor (F-Curve mode) is
+      open, the area you clicked in is switched to a Graph Editor for the
+      duration of the paste and restored afterwards (editor type, Timeline /
+      Dope Sheet mode, and filter settings).
+    - A Graph Editor that is in Drivers mode is never used as a paste target.
+    - The Dope Sheet filters (Only Show Selected, Show Hidden, name filter, ...)
+      are mirrored onto the temporary Graph Editor so the same channels are hit.
+    - Clearer messages when there is nothing to paste into / nothing copied.
+    - Action to Scene Range refuses an action that has no keyframes.
 """
 
 bl_info = {
     "name": "Combined Animation & Gizmo Tools",
     "author": "Venkatesh Sanku",
-    "version": (2, 1, 4),
+    "version": (2, 1, 5),
     "blender": (5, 2, 0),
     "location": (
         "Timeline / Dope Sheet / Graph Editor header, "
@@ -52,6 +65,26 @@ def get_active_action(context):
     obj = get_active_object(context)
     anim = obj.animation_data if obj else None
     return anim.action if anim else None
+
+
+def action_has_keyframes(action):
+    """True if any F-Curve in the (layered) action has a keyframe.
+
+    If the layered-action API is unavailable for some reason, assume True so
+    that the caller is never blocked by a failed lookup.
+    """
+    try:
+        for layer in action.layers:
+            for strip in layer.strips:
+                if strip.type != 'KEYFRAME':
+                    continue
+                for bag in strip.channelbags:
+                    for fcurve in bag.fcurves:
+                        if len(fcurve.keyframe_points) > 0:
+                            return True
+        return False
+    except (AttributeError, RuntimeError, TypeError):
+        return True
 
 
 def ensure_action_slot(anim, obj, preferred_identifier=None):
@@ -177,6 +210,10 @@ class ANIM_OT_action_to_scene_range(bpy.types.Operator):
         if action is None:
             return {'CANCELLED'}
 
+        if not action_has_keyframes(action):
+            self.report({'WARNING'}, "Action has no keyframes")
+            return {'CANCELLED'}
+
         start, end = action.frame_range
         scene = context.scene
 
@@ -192,6 +229,23 @@ class ANIM_OT_action_to_scene_range(bpy.types.Operator):
 # ============================================================
 
 _value_offset_name = None
+
+# Dope Sheet modes in which Paste Connect makes sense.
+_PASTE_DOPESHEET_MODES = {'TIMELINE', 'DOPESHEET', 'ACTION', 'SHAPEKEY'}
+
+# Dope Sheet filter settings that decide which F-Curves a paste can reach.
+# They are mirrored onto the temporary Graph Editor (see below) so that it
+# targets the same channels the Dope Sheet / Timeline is showing.
+_MIRRORED_FILTERS = (
+    "show_only_selected",
+    "show_hidden",
+    "show_only_errors",
+    "show_only_slot_of_active_object",
+    "use_filter_invert",
+    "use_multi_word_filter",
+    "filter_text",
+)
+
 
 def paste_value_offset_item():
     """Detect current-frame-value option from Graph Editor Paste RNA."""
@@ -217,6 +271,146 @@ def paste_value_offset_item():
     return found
 
 
+def _window_region(area):
+    return next((r for r in area.regions if r.type == 'WINDOW'), None)
+
+
+def _find_graph_editor(context):
+    """Return (window, area) of an open Graph Editor in F-Curve mode.
+
+    The current window is searched first, then every other window. A Graph
+    Editor in Drivers mode is skipped - pasting there would hit driver curves.
+    Returns (None, None) if there is none.
+    """
+    windows = list(context.window_manager.windows)
+    current = context.window
+    if current is not None and current in windows:
+        windows.remove(current)
+        windows.insert(0, current)
+
+    for window in windows:
+        for area in window.screen.areas:
+            if area.type != 'GRAPH_EDITOR':
+                continue
+            if getattr(area.spaces.active, "mode", 'FCURVES') == 'FCURVES':
+                return window, area
+    return None, None
+
+
+def _read_filters(dopesheet):
+    return {
+        name: getattr(dopesheet, name)
+        for name in _MIRRORED_FILTERS
+        if hasattr(dopesheet, name)
+    }
+
+
+def _write_filters(dopesheet, values):
+    for name, value in values.items():
+        try:
+            if getattr(dopesheet, name) != value:
+                setattr(dopesheet, name, value)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            pass
+
+
+def _run_graph_paste(context, window, area, value_offset):
+    """Run graph.paste inside the given Graph Editor area.
+
+    Returns (ok, message). `message` is a user-facing reason when ok is False.
+    """
+    region = _window_region(area)
+    if region is None:
+        return False, "Graph Editor WINDOW region not found"
+
+    # Blender needs window + screen + area + region to be consistent,
+    # otherwise it fails with "area not found in screen".
+    with context.temp_override(
+        window=window, screen=window.screen, area=area, region=region
+    ):
+        if not bpy.ops.graph.paste.poll():
+            return False, (
+                "No editable F-Curves to paste into - select the animated "
+                "object or bones, and make sure their curves are visible "
+                "and not locked"
+            )
+        try:
+            result = bpy.ops.graph.paste(
+                offset='START',
+                value_offset=value_offset,
+                merge='OVER_RANGE',
+                flipped=False,
+            )
+        except (RuntimeError, TypeError) as exc:
+            return False, f"Paste Connect failed: {exc}"
+
+    if 'FINISHED' not in result:
+        return False, "Nothing was pasted"
+    return True, ""
+
+
+def _paste_with_temporary_graph_editor(context, value_offset):
+    """Paste from a Dope Sheet / Timeline when no Graph Editor is open.
+
+    The invoking area is switched to a Graph Editor, the paste is executed,
+    and everything is put back (editor type, Timeline/Dope Sheet mode, the
+    Graph Editor's own mode and filters). Nothing is redrawn in between, so
+    the switch is never visible.
+    """
+    window = context.window
+    area = context.area
+    if window is None or area is None:
+        return False, "Paste Connect needs an active editor window"
+
+    saved_ui_type = area.ui_type
+    source_filters = _read_filters(area.spaces.active.dopesheet)
+
+    # An earlier editor switch may have left a (hidden) Graph Editor space in
+    # this area. Remember its mode and filters BEFORE switching, because
+    # Blender itself resets a Graph Editor to F-Curve mode when the area type
+    # is set.
+    existing = next((s for s in area.spaces if s.type == 'GRAPH_EDITOR'), None)
+    saved_mode = existing.mode if existing is not None else None
+    saved_filters = _read_filters(existing.dopesheet) if existing is not None else None
+
+    graph_space = None
+
+    try:
+        area.type = 'GRAPH_EDITOR'
+
+        # Always take the space from the area again after switching.
+        graph_space = area.spaces.active
+        if saved_mode is None:
+            saved_mode = graph_space.mode
+        if saved_filters is None:
+            saved_filters = _read_filters(graph_space.dopesheet)
+
+        if graph_space.mode != 'FCURVES':
+            graph_space.mode = 'FCURVES'
+        _write_filters(graph_space.dopesheet, source_filters)
+
+        return _run_graph_paste(context, window, area, value_offset)
+
+    finally:
+        # Undo our changes to the Graph Editor space while it is still active,
+        # then bring the original editor back.
+        try:
+            if graph_space is not None:
+                if saved_filters is not None:
+                    _write_filters(graph_space.dopesheet, saved_filters)
+                if saved_mode is not None and graph_space.mode != saved_mode:
+                    graph_space.mode = saved_mode
+        except (AttributeError, RuntimeError, ReferenceError):
+            pass
+
+        try:
+            area.ui_type = saved_ui_type
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            print(f"[Combined Tools] Could not restore editor type: {exc}")
+
+        area.tag_redraw()
+
+
 class PASTE_CONNECT(bpy.types.Operator):
     """Paste copied keyframes while connecting the first pasted key to the current curve value."""
     bl_idname = "pasteconnect.pasteconnect"
@@ -225,10 +419,14 @@ class PASTE_CONNECT(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return (
-            context.area is not None
-            and context.area.type in {'GRAPH_EDITOR', 'DOPESHEET_EDITOR'}
-        )
+        area = context.area
+        if area is None:
+            return False
+        if area.type == 'GRAPH_EDITOR':
+            return True
+        if area.type == 'DOPESHEET_EDITOR':
+            return getattr(context.space_data, "mode", None) in _PASTE_DOPESHEET_MODES
+        return False
 
     def execute(self, context):
         value_offset = paste_value_offset_item()
@@ -237,58 +435,26 @@ class PASTE_CONNECT(bpy.types.Operator):
             self.report({'WARNING'}, "Current Frame Value option is unavailable")
             return {'CANCELLED'}
 
-        graph_window = context.window
-        graph_area = None
-        graph_region = None
-
-        if context.area.type == 'DOPESHEET_EDITOR':
-            # 1. Try to find a Graph Editor in the current window first
-            for area in context.window.screen.areas:
-                if area.type == 'GRAPH_EDITOR':
-                    graph_area = area
-                    break
-            
-            # 2. If not found, check all other windows
-            if not graph_area:
-                for window in context.window_manager.windows:
-                    for area in window.screen.areas:
-                        if area.type == 'GRAPH_EDITOR':
-                            graph_area = area
-                            graph_window = window
-                            break
-                    if graph_area:
-                        break
-            
-            if not graph_area:
-                self.report({'WARNING'}, "Paste Connect requires a Graph Editor open somewhere in the workspace")
-                return {'CANCELLED'}
+        if context.area.type == 'GRAPH_EDITOR':
+            # Already in a Graph Editor: paste right here.
+            ok, message = _run_graph_paste(
+                context, context.window, context.area, value_offset
+            )
         else:
-            graph_area = context.area
-
-        # Find the WINDOW region for the Graph Editor (critical for override)
-        for region in graph_area.regions:
-            if region.type == 'WINDOW':
-                graph_region = region
-                break
-                
-        if not graph_region:
-            self.report({'WARNING'}, "Graph Editor WINDOW region not found")
-            return {'CANCELLED'}
-
-        try:
-            # Blender Context Override (Needs window, area, and region to prevent 'area not found in screen')
-            with context.temp_override(window=graph_window, area=graph_area, region=graph_region):
-                result = bpy.ops.graph.paste(
-                    offset='START',
-                    value_offset=value_offset,
-                    merge='OVER_RANGE',
-                    flipped=False,
+            # Dope Sheet / Timeline: use an open Graph Editor if there is one,
+            # otherwise borrow this area for the duration of the paste.
+            graph_window, graph_area = _find_graph_editor(context)
+            if graph_area is not None:
+                ok, message = _run_graph_paste(
+                    context, graph_window, graph_area, value_offset
                 )
-        except (RuntimeError, TypeError) as exc:
-            self.report({'WARNING'}, f"Paste Connect failed: {exc}")
-            return {'CANCELLED'}
+            else:
+                ok, message = _paste_with_temporary_graph_editor(
+                    context, value_offset
+                )
 
-        if 'FINISHED' not in result:
+        if not ok:
+            self.report({'WARNING'}, message)
             return {'CANCELLED'}
 
         return {'FINISHED'}
@@ -320,10 +486,10 @@ def _draw_action_selector(layout, context):
     layout.template_ID(anim, "action", new="anim.new_action")
 
     # Blender 4.4+ Action Slot selector.
-    if (anim.action is not None 
-        and hasattr(anim, "action_slot") 
+    if (anim.action is not None
+        and hasattr(anim, "action_slot")
         and hasattr(anim, "action_suitable_slots")):
-        
+
         layout.prop_search(
             anim, "action_slot", anim, "action_suitable_slots", text=""
         )
@@ -463,11 +629,11 @@ classes = (
 _UI_HOOKS = (
     ("DOPESHEET_HT_header", cagt_draw_dopesheet_header),
     ("GRAPH_HT_header", cagt_draw_graph_header),
-    
+
     # Graph Editor Menus
     ("GRAPH_MT_context_menu", cagt_draw_paste_connect),
     ("GRAPH_MT_key", cagt_draw_paste_connect),
-    
+
     # Dope Sheet & Timeline Menus
     ("DOPESHEET_MT_context_menu", cagt_draw_paste_connect),
     ("DOPESHEET_MT_key", cagt_draw_paste_connect),
@@ -504,7 +670,7 @@ def register():
     for type_name, fn in _UI_HOOKS:
         _attach(type_name, fn)
 
-    print("Combined Animation & Gizmo Tools v2.1.4 loaded - Blender 5.2+")
+    print("Combined Animation & Gizmo Tools v2.1.5 loaded - Blender 5.2+")
 
 
 def unregister():
