@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Combined Animation & Gizmo Tools - v2.1.5
+Combined Animation & Gizmo Tools - v2.1.6
 Blender 5.2.4 LTS Compatible
 
 Features:
@@ -18,6 +18,12 @@ Location:
     Graph Editor / Dope Sheet / Timeline right-click (Paste Connect)
     3D View > Sidebar > Tool
 
+Changes in 2.1.6:
+    - Safer failure handling for Paste Connect: the temporary editor switch is
+      verified, the original editor is always restored, and any unexpected
+      error is shown as a warning (details go to the system console) instead
+      of a Python traceback.
+
 Changes in 2.1.5:
     - Paste Connect no longer needs a Graph Editor to be open when it is used
       from the Dope Sheet or Timeline. If no Graph Editor (F-Curve mode) is
@@ -34,7 +40,7 @@ Changes in 2.1.5:
 bl_info = {
     "name": "Combined Animation & Gizmo Tools",
     "author": "Venkatesh Sanku",
-    "version": (2, 1, 5),
+    "version": (2, 1, 6),
     "blender": (5, 2, 0),
     "location": (
         "Timeline / Dope Sheet / Graph Editor header, "
@@ -49,6 +55,7 @@ bl_info = {
 }
 
 import math
+import traceback
 import bpy
 
 
@@ -378,6 +385,14 @@ def _paste_with_temporary_graph_editor(context, value_offset):
     try:
         area.type = 'GRAPH_EDITOR'
 
+        # Some areas cannot change type; Blender then ignores the request
+        # silently. Never carry on in that case.
+        if area.type != 'GRAPH_EDITOR' or area.spaces.active.type != 'GRAPH_EDITOR':
+            return False, (
+                "This editor cannot be switched temporarily - open a "
+                "Graph Editor and try again"
+            )
+
         # Always take the space from the area again after switching.
         graph_space = area.spaces.active
         if saved_mode is None:
@@ -395,12 +410,12 @@ def _paste_with_temporary_graph_editor(context, value_offset):
         # Undo our changes to the Graph Editor space while it is still active,
         # then bring the original editor back.
         try:
-            if graph_space is not None:
+            if graph_space is not None and graph_space.type == 'GRAPH_EDITOR':
                 if saved_filters is not None:
                     _write_filters(graph_space.dopesheet, saved_filters)
                 if saved_mode is not None and graph_space.mode != saved_mode:
                     graph_space.mode = saved_mode
-        except (AttributeError, RuntimeError, ReferenceError):
+        except (AttributeError, TypeError, RuntimeError, ReferenceError):
             pass
 
         try:
@@ -409,6 +424,23 @@ def _paste_with_temporary_graph_editor(context, value_offset):
             print(f"[Combined Tools] Could not restore editor type: {exc}")
 
         area.tag_redraw()
+
+
+def _paste_connect(context, value_offset):
+    """Pick the right way to paste for the editor Paste Connect was used in.
+
+    Returns (ok, message).
+    """
+    if context.area.type == 'GRAPH_EDITOR':
+        # Already in a Graph Editor: paste right here.
+        return _run_graph_paste(context, context.window, context.area, value_offset)
+
+    # Dope Sheet / Timeline: use an open Graph Editor if there is one,
+    # otherwise borrow this area for the duration of the paste.
+    graph_window, graph_area = _find_graph_editor(context)
+    if graph_area is not None:
+        return _run_graph_paste(context, graph_window, graph_area, value_offset)
+    return _paste_with_temporary_graph_editor(context, value_offset)
 
 
 class PASTE_CONNECT(bpy.types.Operator):
@@ -435,23 +467,12 @@ class PASTE_CONNECT(bpy.types.Operator):
             self.report({'WARNING'}, "Current Frame Value option is unavailable")
             return {'CANCELLED'}
 
-        if context.area.type == 'GRAPH_EDITOR':
-            # Already in a Graph Editor: paste right here.
-            ok, message = _run_graph_paste(
-                context, context.window, context.area, value_offset
-            )
-        else:
-            # Dope Sheet / Timeline: use an open Graph Editor if there is one,
-            # otherwise borrow this area for the duration of the paste.
-            graph_window, graph_area = _find_graph_editor(context)
-            if graph_area is not None:
-                ok, message = _run_graph_paste(
-                    context, graph_window, graph_area, value_offset
-                )
-            else:
-                ok, message = _paste_with_temporary_graph_editor(
-                    context, value_offset
-                )
+        try:
+            ok, message = _paste_connect(context, value_offset)
+        except (RuntimeError, TypeError, AttributeError, ReferenceError) as exc:
+            traceback.print_exc()          # full details in the system console
+            self.report({'WARNING'}, f"Paste Connect failed: {exc}")
+            return {'CANCELLED'}
 
         if not ok:
             self.report({'WARNING'}, message)
@@ -670,7 +691,7 @@ def register():
     for type_name, fn in _UI_HOOKS:
         _attach(type_name, fn)
 
-    print("Combined Animation & Gizmo Tools v2.1.5 loaded - Blender 5.2+")
+    print("Combined Animation & Gizmo Tools v2.1.6 loaded - Blender 5.2+")
 
 
 def unregister():
